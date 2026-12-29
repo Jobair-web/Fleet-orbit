@@ -1,0 +1,441 @@
+// Fleet Orbit — Vehicle & Delivery Management System
+// PostgreSQL (Neon) + Prisma. See docs/DATABASE.md for the ER diagram and
+// the reasoning behind the capacity transaction / row-lock design.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// ---------------------------------------------------------------- enums
+
+enum Role {
+  ADMIN
+  DISPATCHER
+  FLEET_MANAGER
+  DRIVER
+  CUSTOMER
+}
+
+enum DriverStatus {
+  AVAILABLE
+  ON_TRIP
+  OFF_DUTY
+  SUSPENDED
+}
+
+enum VehicleType {
+  VAN
+  TRUCK
+  PICKUP
+  BIKE
+  COVERED_VAN
+}
+
+enum VehicleStatus {
+  AVAILABLE
+  ON_TRIP
+  IN_MAINTENANCE
+  OUT_OF_SERVICE
+}
+
+enum FuelType {
+  DIESEL
+  PETROL
+  CNG
+  ELECTRIC
+  HYBRID
+}
+
+enum ShipmentStatus {
+  REQUESTED
+  CONFIRMED
+  ASSIGNED
+  PICKED_UP
+  IN_TRANSIT
+  OUT_FOR_DELIVERY
+  DELIVERED
+  CANCELLED
+  FAILED_DELIVERY
+  RETURNED
+}
+
+enum Priority {
+  NORMAL
+  URGENT
+}
+
+enum TripStatus {
+  PLANNED
+  STARTED
+  COMPLETED
+  CANCELLED
+}
+
+enum MaintenanceType {
+  ROUTINE
+  REPAIR
+  INSPECTION
+  TIRE
+  OTHER
+}
+
+enum MaintenanceStatus {
+  SCHEDULED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+// ---------------------------------------------------------------- auth + users
+// User/Session/Account/Verification follow the BetterAuth Prisma adapter
+// contract; role/isActive/phone are BetterAuth additional fields.
+
+model User {
+  id            String    @id @default(cuid())
+  name          String
+  email         String    @unique
+  emailVerified Boolean   @default(false)
+  image         String?
+  phone         String?
+  role          Role      @default(CUSTOMER)
+  isActive      Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  sessions      Session[]
+  accounts      Account[]
+  driverProfile DriverProfile?
+
+  shipmentsAsCustomer Shipment[] @relation("ShipmentCustomer")
+  shipmentsCreated    Shipment[] @relation("ShipmentCreatedBy")
+  statusChanges       ShipmentStatusHistory[]
+  auditLogs           AuditLog[]
+  notifications       Notification[]
+  maintenanceCreated  MaintenanceRecord[]
+  agentRuns           AgentRun[]
+
+  @@index([role])
+  @@index([isActive])
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  expiresAt DateTime
+  token     String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  ipAddress String?
+  userAgent String?
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Account {
+  id                    String    @id @default(cuid())
+  accountId             String
+  providerId            String
+  userId                String
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([userId])
+}
+
+model Verification {
+  id         String    @id @default(cuid())
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@index([identifier])
+}
+
+// ---------------------------------------------------------------- fleet
+
+model DriverProfile {
+  id            String       @id @default(cuid())
+  userId        String       @unique
+  user          User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  licenseNumber String       @unique
+  licenseType   String       @default("Light")
+  licenseExpiry DateTime
+  status        DriverStatus @default(AVAILABLE)
+  rating        Float        @default(5)
+  photo         String?
+  isArchived    Boolean      @default(false)
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  trips         Trip[]
+  locationPings LocationPing[]
+
+  @@index([status])
+  @@index([licenseExpiry])
+}
+
+model Vehicle {
+  id                 String        @id @default(cuid())
+  plateNumber        String        @unique
+  type               VehicleType
+  make               String
+  model              String
+  year               Int
+  maxLoadKg          Float
+  maxVolumeM3        Float?
+  fuelType           FuelType      @default(DIESEL)
+  odometerKm         Float         @default(0)
+  status             VehicleStatus @default(AVAILABLE)
+  insuranceExpiry    DateTime
+  registrationExpiry DateTime
+  isArchived         Boolean       @default(false)
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  trips              Trip[]
+  maintenanceRecords MaintenanceRecord[]
+
+  @@index([status])
+  @@index([type])
+  @@index([insuranceExpiry])
+  @@index([registrationExpiry])
+}
+
+// ---------------------------------------------------------------- shipments & trips
+
+model Shipment {
+  id                 String         @id @default(cuid())
+  trackingCode       String         @unique
+  customerId         String
+  customer           User           @relation("ShipmentCustomer", fields: [customerId], references: [id])
+  createdById        String
+  createdBy          User           @relation("ShipmentCreatedBy", fields: [createdById], references: [id])
+
+  pickupAddress      String
+  pickupLat          Float
+  pickupLng          Float
+  pickupContactName  String
+  pickupContactPhone String
+
+  dropoffAddress      String
+  dropoffLat          Float
+  dropoffLng          Float
+  dropoffContactName  String
+  dropoffContactPhone String
+
+  description        String
+  weightKg           Float
+  volumeM3           Float?
+  priority           Priority       @default(NORMAL)
+  scheduledPickupAt  DateTime
+  expectedDeliveryAt DateTime?
+  status             ShipmentStatus @default(REQUESTED)
+  notes              String?
+  // 4-digit PIN the receiver reads to the driver for proof of delivery.
+  deliveryPin        String?
+  rejectReason       String?
+  failureReason      String?
+  deliveredAt        DateTime?
+  cancelledAt        DateTime?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  tripShipment  TripShipment?
+  statusHistory ShipmentStatusHistory[]
+  proofOfDelivery ProofOfDelivery?
+
+  @@index([status])
+  @@index([customerId, status])
+  @@index([priority])
+  @@index([scheduledPickupAt])
+  @@index([createdAt])
+}
+
+model Trip {
+  id             String     @id @default(cuid())
+  tripCode       String     @unique
+  driverId       String
+  driver         DriverProfile @relation(fields: [driverId], references: [id])
+  vehicleId      String
+  vehicle        Vehicle    @relation(fields: [vehicleId], references: [id])
+  status         TripStatus @default(PLANNED)
+  plannedStartAt DateTime
+  startedAt      DateTime?
+  endedAt        DateTime?
+  startOdometer  Float?
+  endOdometer    Float?
+  distanceKm     Float?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  shipments     TripShipment[]
+  locationPings LocationPing[]
+
+  @@index([status])
+  @@index([driverId, status])
+  @@index([vehicleId, status])
+  @@index([plannedStartAt])
+}
+
+model TripShipment {
+  id         String   @id @default(cuid())
+  tripId     String
+  trip       Trip     @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  // A shipment sits on at most one trip at a time; unassign deletes the row.
+  shipmentId String   @unique
+  shipment   Shipment @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  stopOrder  Int      @default(1)
+  createdAt  DateTime @default(now())
+
+  @@index([tripId, stopOrder])
+}
+
+model ShipmentStatusHistory {
+  id         String         @id @default(cuid())
+  shipmentId String
+  shipment   Shipment       @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  status     ShipmentStatus
+  changedById String?
+  changedBy  User?          @relation(fields: [changedById], references: [id])
+  note       String?
+  lat        Float?
+  lng        Float?
+  createdAt  DateTime       @default(now())
+
+  @@index([shipmentId, createdAt])
+}
+
+model LocationPing {
+  id         String        @id @default(cuid())
+  tripId     String
+  trip       Trip          @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  driverId   String
+  driver     DriverProfile @relation(fields: [driverId], references: [id])
+  lat        Float
+  lng        Float
+  speed      Float?
+  heading    Float?
+  recordedAt DateTime      @default(now())
+
+  @@index([tripId, recordedAt])
+  @@index([driverId, recordedAt])
+}
+
+model ProofOfDelivery {
+  id            String   @id @default(cuid())
+  shipmentId    String   @unique
+  shipment      Shipment @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  recipientName String
+  // Canvas signature PNG (data URL) and photo (Cloudinary URL or data URL fallback).
+  signatureUrl  String?
+  photoUrl      String?
+  otpVerified   Boolean  @default(false)
+  note          String?
+  lat           Float?
+  lng           Float?
+  deliveredAt   DateTime @default(now())
+  createdAt     DateTime @default(now())
+}
+
+// ---------------------------------------------------------------- operations
+
+model MaintenanceRecord {
+  id                String            @id @default(cuid())
+  vehicleId         String
+  vehicle           Vehicle           @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+  type              MaintenanceType
+  description       String
+  scheduledDate     DateTime
+  completedDate     DateTime?
+  status            MaintenanceStatus @default(SCHEDULED)
+  cost              Float             @default(0)
+  odometerAtService Float?
+  nextServiceKm     Float?
+  nextServiceDate   DateTime?
+  vendor            String?
+  createdById       String
+  createdBy         User              @relation(fields: [createdById], references: [id])
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  @@index([vehicleId, status])
+  @@index([scheduledDate])
+  @@index([status])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  actorId   String?
+  actor     User?    @relation(fields: [actorId], references: [id])
+  action    String
+  entity    String
+  entityId  String
+  meta      Json?
+  createdAt DateTime @default(now())
+
+  @@index([entity, entityId])
+  @@index([actorId, createdAt])
+  @@index([createdAt])
+}
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String
+  body      String
+  link      String?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, readAt, createdAt])
+}
+
+// ---------------------------------------------------------------- AI agents
+// EJP-14 AI agent quota + audit. Metadata only: no prompts, outputs or
+// personal data are stored. Counters are incremented atomically with a
+// guarded upsert (see src/lib/ai/quota.ts).
+
+model AgentRun {
+  id         String   @id @default(cuid())
+  actorId    String
+  actor      User     @relation(fields: [actorId], references: [id], onDelete: Cascade)
+  agentName  String
+  mode       String // live | fallback
+  provider   String?
+  model      String?
+  status     String // completed | fallback | quota | no-data
+  durationMs Int      @default(0)
+  createdAt  DateTime @default(now())
+
+  @@index([actorId, createdAt])
+  @@index([agentName, createdAt])
+}
+
+model AgentDailyCounter {
+  id        String   @id @default(cuid())
+  scope     String // "user:<userId>" or "global"
+  day       String // UTC day key YYYY-MM-DD
+  count     Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([scope, day])
+}
